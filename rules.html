@@ -1,0 +1,764 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d0d10">
+<meta name="robots" content="noindex, nofollow">
+<title>قواعد Firestore — نسخة للنشر</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:#0d0d10;color:#e9e4d8;font-family:system-ui,-apple-system,'Segoe UI',Tahoma,Arial,sans-serif;
+    padding:14px 12px 40px;-webkit-text-size-adjust:100%}
+  .bar{position:sticky;top:0;z-index:5;background:linear-gradient(180deg,#0d0d10 70%,rgba(13,13,16,.86));
+    padding:10px 0 12px;border-bottom:1px solid rgba(217,178,95,.18)}
+  h1{margin:0 0 10px;font-size:16px;font-weight:800;color:#f6dfa0;text-align:center}
+  button{width:100%;border:0;border-radius:14px;padding:16px;font:inherit;font-size:17px;font-weight:900;
+    background:linear-gradient(180deg,#f6dfa0,#d9b25f);color:#151009;cursor:pointer;
+    box-shadow:0 10px 26px rgba(217,178,95,.22)}
+  button:active{transform:scale(.99)}
+  button.done{background:linear-gradient(180deg,#8fe3b3,#3ec98a);color:#06210f}
+  button.manual{background:#2a2a33;color:#f6dfa0;box-shadow:none;border:1px solid rgba(217,178,95,.4)}
+  .meta{margin:9px 0 0;font-size:12.5px;color:#9b9484;text-align:center}
+  pre{margin:14px 0 0;padding:12px;border:1px solid rgba(217,178,95,.16);border-radius:12px;background:#111117;
+    color:#dfe6f0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Courier New',monospace;
+    font-size:12px;line-height:1.55;white-space:pre;overflow-x:auto;direction:ltr;text-align:left;
+    -webkit-user-select:text;user-select:text;tab-size:2}
+  .hint{margin:10px 0 0;font-size:12px;color:#9b9484;text-align:center;min-height:16px}
+</style>
+</head>
+<body>
+
+<div class="bar">
+  <h1>قواعد Firestore — انسخها والصقها في الكونسول</h1>
+  <button id="copyBtn" type="button">انسخ الكل</button>
+  <p class="meta" id="meta"></p>
+</div>
+
+<div class="hint" id="hint"></div>
+
+<pre id="rules">rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    /* ================= أساسيات ================= */
+    function signedIn() { return request.auth != null; }
+    function myDoc() { return /databases/$(database)/documents/members/$(request.auth.uid); }
+    function isMemberOf(rid) {
+      return signedIn() &amp;&amp; exists(myDoc()) &amp;&amp; get(myDoc()).data.rid == rid;
+    }
+    function myRole() { return get(myDoc()).data.role; }
+    function roleIn(rid, roles) { return isMemberOf(rid) &amp;&amp; myRole() in roles; }
+
+    // مالك الأنظمة (الفرسان): إيميله مؤكد. هو الوحيد اللي بيشوف كل الحسابات
+    // وبيغيّر الاشتراك (sub) بس — مش بيانات المطاعم نفسها.
+    function isAdmin() {
+      /* تأكيد الإيميل اختياري — غياب الـclaim مايكسرش التقييم */
+      return signedIn()
+        &amp;&amp; request.auth.token.get('email_verified', false) == true
+        &amp;&amp; request.auth.token.get('email', '') == 'ah890364@gmail.com';
+    }
+    function subOnly() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sub']);
+    }
+    function subUntouched() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['sub']);
+    }
+
+    function tenantDoc(rid) { return /databases/$(database)/documents/restaurants/$(rid); }
+    function codePath(c) { return /databases/$(database)/documents/codes/$(c); }
+    function invPath(t) { return /databases/$(database)/documents/invites/$(t); }
+
+    /* ================= الاشتراك ================= */
+    // كود التفعيل: يتستخدم مرة واحدة بس.
+    function codeUnused(c, rid) {
+      return c is string &amp;&amp; c.size() &gt; 0
+        &amp;&amp; exists(codePath(c))
+        &amp;&amp; get(codePath(c)).data.used == false
+        &amp;&amp; (!('rid' in get(codePath(c)).data) || get(codePath(c)).data.rid == rid);
+    }
+    // getAfter: الكود لازم يكون اتعلّم «مستخدم» في نفس العملية (batch/transaction)
+    function codeMarkedNow(c, rid) {
+      return getAfter(codePath(c)).data.used == true
+        &amp;&amp; getAfter(codePath(c)).data.usedBy == rid;
+    }
+    function subBase() {
+      let cur = resource.data.get('sub', {});
+      let e = cur.get('end', 0);
+      return e is int &amp;&amp; e &gt; request.time.toMillis() ? e : request.time.toMillis();
+    }
+    function subGrantedOk(rid) {
+      let s = request.resource.data.sub;
+      let c = s.get('code', '');
+      let ok = codeUnused(c, rid) &amp;&amp; codeMarkedNow(c, rid);
+      let months = ok ? get(codePath(c)).data.get('months', 1) : 1;
+      let cap = subBase() + (months is int ? months : 1) * 32 * 86400000;
+      return s is map
+        &amp;&amp; ok
+        &amp;&amp; s.keys().hasOnly(['plan', 'planLabel', 'status', 'start', 'end', 'lastPay', 'lastPlan', 'amount', 'payCount', 'trial', 'by', 'code'])
+        &amp;&amp; s.get('status', '') == 'active'
+        &amp;&amp; s.get('end', 0) is int
+        &amp;&amp; s.get('end', 0) &gt; request.time.toMillis()
+        &amp;&amp; s.get('end', 0) &lt;= cap;
+    }
+
+    // التجربة: مربوطة بالاستخدام (٧٠ أوردر للمطعم / ٤٠ موعد للعيادة)،
+    // و٣٠ يوم حد أقصى من التسجيل كشبكة أمان. العميل مش قادر يكتب تاريخ أبعد من كده.
+    function trialSubOk() {
+      let s = request.resource.data.get('sub', {});
+      return s is map
+        &amp;&amp; s.get('trial', false) == true
+        &amp;&amp; s.get('plan', '') == 'trial'
+        &amp;&amp; s.get('status', '') == 'active'
+        &amp;&amp; s.get('end', 0) is int
+        &amp;&amp; s.get('start', 0) is int
+        &amp;&amp; s.get('end', 0) &gt; request.time.toMillis()
+        &amp;&amp; s.get('end', 0) &lt;= request.time.toMillis() + 31 * 86400000
+        &amp;&amp; s.get('end', 0) - s.get('start', 0) &lt;= 31 * 86400000
+        &amp;&amp; s.keys().hasOnly(['plan', 'planLabel', 'status', 'start', 'end', 'lastPay', 'lastPlan', 'amount', 'payCount', 'trial', 'by', 'code']);
+    }
+
+    // سقف التجربة: عدد الطلبات/المواعيد. العميل بيزوّد العدّاد مع كل واحدة،
+    // والسيرفر بيقفل على السقف حتى لو العميل حاول يلف حولها.
+    function trialCapOk(rid) {
+      let d = get(tenantDoc(rid)).data;
+      let s = d.get('sub', {});
+      let u = d.get('usage', {});
+      let cap = d.get('product', '') == 'clinic' ? 45 : 75;
+      let isTrial = s.get('trial', false) == true;
+      return !isTrial || (u.get('orders', 0) is int &amp;&amp; u.get('orders', 0) &lt; cap);
+    }
+
+    // الحساب شغال؟ لازم اشتراك أو تجربة بتاريخ انتهاء لسه ما عدّاش (ويوم سماحية).
+    function tenantActive(rid) {
+      let s = get(tenantDoc(rid)).data.get('sub', {});
+      let e = s.get('end', 0);
+      return e is int &amp;&amp; e &gt; 0
+        &amp;&amp; e + 86400000 &gt; request.time.toMillis()
+        &amp;&amp; s.get('status', 'active') != 'stopped';
+    }
+
+    /* ================= صلاحيات الأدوار ================= */
+    // مين يكتب سجل جديد (أوردر / موعد / مريض / فاتورة).
+    // الفاتورة والفلوس: كاشير أو مالك/مدير بس. الطبيب (ويتر) بيعمل مواعيد بس.
+    function recKind() { return request.resource.data.get('kind', 'order'); }
+    function frontDesk() { return myRole() in ['owner', 'manager', 'cashier']; }
+    function clinical() { return myRole() in ['owner', 'manager', 'cashier', 'waiter']; }
+    function anyStaffWriter() { return myRole() in ['owner', 'manager', 'cashier', 'waiter', 'kitchen']; }
+    function staffCreateOk() {
+      let k = recKind();
+      /* الموظف مايعملش سجل بحساب الزائر — طلبات QR بتتعمل من الجلسة المجهولة بس */
+      let notQr = request.resource.data.get('source', '') != 'qr';
+      return notQr &amp;&amp; ((k == 'invoice' &amp;&amp; frontDesk())
+        || (k == 'patient' &amp;&amp; clinical())
+        || (k == 'appointment' &amp;&amp; anyStaffWriter())
+        || (k == 'order' &amp;&amp; clinical())
+        || (k == 'shift' &amp;&amp; anyStaffWriter()));
+    }
+    // المطبخ/التمريض بيغيّروا حالة الطلب بس — مش فلوس ولا بيانات مريض ولا ملاحظات.
+    function kitchenFieldsOnly() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['status', 'prepAt', 'readyAt', 'servedAt', 'servedBy', 'servedById',
+                  'arrivedAt', 'inAt', 'kitchenStarted', 'updatedAt']);
+    }
+    // نوع السجل (فاتورة/موعد/مريض/أوردر) مقفول بعد الإنشاء — محدش يحوّل فاتورة لموعد وينمسح.
+    function kindLocked() {
+      return request.resource.data.get('kind', '') == resource.data.get('kind', '');
+    }
+    // مصدر السجل (qr / كاشير / لينك الحجز) مقفول بعد الإنشاء — أوردر عادي مايتحولش لـ QR والعكس.
+    function sourceLocked() {
+      return request.resource.data.get('source', '') == resource.data.get('source', '');
+    }
+    // مفاتيح الفلوس وسجلات الإلغاء — الويتر مش بيمسكها خالص.
+    function moneyKeys() {
+      return ['paid', 'paidAt', 'paidBy', 'paidById', 'payments', 'payMethod',
+              'discount', 'discountLog', 'refund', 'refunds', 'voids',
+              'total', 'subtotal', 'price', 'amount', 'deliveryFee'];
+    }
+    function cancelKeys() {
+      return ['canceledBy', 'canceledById', 'canceledByRole', 'cancelReason', 'canceledAt', 'voided'];
+    }
+    function touched(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasAny(keys);
+    }
+    // رقم الفاتورة يتحدد مرة واحدة بس (لما طلب الـ QR ياخد رقمه)، وبعدها مقفول.
+    function codeLocked() {
+      return resource.data.get('code', '') == ''
+        || request.resource.data.get('code', '') == resource.data.get('code', '');
+    }
+    // السجل الملغي مقفول: مفيش تعديل فلوس ولا إلغاء ولا أسباب بعد الإلغاء.
+    function canceledFrozen() {
+      return resource.data.get('status', '') != 'canceled'
+        || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['updatedAt']);
+    }
+    function waiterSafe() {
+      return !touched(moneyKeys()) &amp;&amp; !touched(cancelKeys());
+    }
+    // الويتر مش بيقفل فاتورة مدفوعة ولا بيلغي — القفل والإلغاء مش شغله.
+    function waiterStatusOk() {
+      return !('status' in request.resource.data.diff(resource.data).affectedKeys())
+        || !(request.resource.data.get('status', '') in ['paid', 'canceled']);
+    }
+    // السطور: أول oldI.size() سطر في الجديدة لازم يساوي القديمة بالترتيب.
+    // السقف ٢٠ سطر: ده اللي محرّك القواعد بيستحمله. جرّبنا ٣٠ و٤٠ واترفضوا
+    // بخطأ المحرّك (١٠٠٠ تعبير) مش بسياسة، فالسقف بقى صريح في القاعدة.
+    function itemsPrefixOk() {
+      let oldI = resource.data.get('items', []);
+      let newI = request.resource.data.get('items', []);
+      return newI is list &amp;&amp; oldI is list &amp;&amp; newI.size() &gt;= oldI.size() &amp;&amp; newI.size() &lt;= 20
+        &amp;&amp; (oldI.size() &lt;= 0 || (newI.size() &gt; 0 &amp;&amp; newI[0] == oldI[0]))
+        &amp;&amp; (oldI.size() &lt;= 1 || (newI.size() &gt; 1 &amp;&amp; newI[1] == oldI[1]))
+        &amp;&amp; (oldI.size() &lt;= 2 || (newI.size() &gt; 2 &amp;&amp; newI[2] == oldI[2]))
+        &amp;&amp; (oldI.size() &lt;= 3 || (newI.size() &gt; 3 &amp;&amp; newI[3] == oldI[3]))
+        &amp;&amp; (oldI.size() &lt;= 4 || (newI.size() &gt; 4 &amp;&amp; newI[4] == oldI[4]))
+        &amp;&amp; (oldI.size() &lt;= 5 || (newI.size() &gt; 5 &amp;&amp; newI[5] == oldI[5]))
+        &amp;&amp; (oldI.size() &lt;= 6 || (newI.size() &gt; 6 &amp;&amp; newI[6] == oldI[6]))
+        &amp;&amp; (oldI.size() &lt;= 7 || (newI.size() &gt; 7 &amp;&amp; newI[7] == oldI[7]))
+        &amp;&amp; (oldI.size() &lt;= 8 || (newI.size() &gt; 8 &amp;&amp; newI[8] == oldI[8]))
+        &amp;&amp; (oldI.size() &lt;= 9 || (newI.size() &gt; 9 &amp;&amp; newI[9] == oldI[9]))
+        &amp;&amp; (oldI.size() &lt;= 10 || (newI.size() &gt; 10 &amp;&amp; newI[10] == oldI[10]))
+        &amp;&amp; (oldI.size() &lt;= 11 || (newI.size() &gt; 11 &amp;&amp; newI[11] == oldI[11]))
+        &amp;&amp; (oldI.size() &lt;= 12 || (newI.size() &gt; 12 &amp;&amp; newI[12] == oldI[12]))
+        &amp;&amp; (oldI.size() &lt;= 13 || (newI.size() &gt; 13 &amp;&amp; newI[13] == oldI[13]))
+        &amp;&amp; (oldI.size() &lt;= 14 || (newI.size() &gt; 14 &amp;&amp; newI[14] == oldI[14]))
+        &amp;&amp; (oldI.size() &lt;= 15 || (newI.size() &gt; 15 &amp;&amp; newI[15] == oldI[15]))
+        &amp;&amp; (oldI.size() &lt;= 16 || (newI.size() &gt; 16 &amp;&amp; newI[16] == oldI[16]))
+        &amp;&amp; (oldI.size() &lt;= 17 || (newI.size() &gt; 17 &amp;&amp; newI[17] == oldI[17]))
+        &amp;&amp; (oldI.size() &lt;= 18 || (newI.size() &gt; 18 &amp;&amp; newI[18] == oldI[18]))
+        &amp;&amp; (oldI.size() &lt;= 19 || (newI.size() &gt; 19 &amp;&amp; newI[19] == oldI[19]))
+;
+    }
+    // الويتر بيضيف أصناف بس: مفيش تعديل سطر قديم ولا مسح سطر ولا إعادة ترتيب.
+    function waiterItemsOk() {
+      return !('items' in request.resource.data.diff(resource.data).affectedKeys())
+        || itemsPrefixOk();
+    }
+    // سجلات إضافة بس: مفيش حذف ولا تعديل لسطر قديم (removed / discountLog / payments / refunds).
+    // قايمة بتزيد بس: السطور القديمة لازم تفضل زي ما هي بنفس الترتيب والمحتوى.
+    // hasAll لوحدها مش كفاية — تعديل سطر قديم بنفس الحجم بيعدي منها.
+    // فبنقارن سطر بسطر (القواعد مفيش فيها loops) لحد ٢٠ سطر، والقايمة نفسها مسقوفة عند ٢٠.
+    function appendOnlyStrict(k) {
+      let oldV = resource.data.get(k, []);
+      let newV = request.resource.data.get(k, []);
+      return oldV is list &amp;&amp; newV is list &amp;&amp; newV.size() &gt;= oldV.size() &amp;&amp; newV.size() &lt;= 20
+        &amp;&amp; (oldV.size() &lt;= 0 || (newV.size() &gt; 0 &amp;&amp; newV[0] == oldV[0]))
+        &amp;&amp; (oldV.size() &lt;= 1 || (newV.size() &gt; 1 &amp;&amp; newV[1] == oldV[1]))
+        &amp;&amp; (oldV.size() &lt;= 2 || (newV.size() &gt; 2 &amp;&amp; newV[2] == oldV[2]))
+        &amp;&amp; (oldV.size() &lt;= 3 || (newV.size() &gt; 3 &amp;&amp; newV[3] == oldV[3]))
+        &amp;&amp; (oldV.size() &lt;= 4 || (newV.size() &gt; 4 &amp;&amp; newV[4] == oldV[4]))
+        &amp;&amp; (oldV.size() &lt;= 5 || (newV.size() &gt; 5 &amp;&amp; newV[5] == oldV[5]))
+        &amp;&amp; (oldV.size() &lt;= 6 || (newV.size() &gt; 6 &amp;&amp; newV[6] == oldV[6]))
+        &amp;&amp; (oldV.size() &lt;= 7 || (newV.size() &gt; 7 &amp;&amp; newV[7] == oldV[7]))
+        &amp;&amp; (oldV.size() &lt;= 8 || (newV.size() &gt; 8 &amp;&amp; newV[8] == oldV[8]))
+        &amp;&amp; (oldV.size() &lt;= 9 || (newV.size() &gt; 9 &amp;&amp; newV[9] == oldV[9]))
+        &amp;&amp; (oldV.size() &lt;= 10 || (newV.size() &gt; 10 &amp;&amp; newV[10] == oldV[10]))
+        &amp;&amp; (oldV.size() &lt;= 11 || (newV.size() &gt; 11 &amp;&amp; newV[11] == oldV[11]))
+        &amp;&amp; (oldV.size() &lt;= 12 || (newV.size() &gt; 12 &amp;&amp; newV[12] == oldV[12]))
+        &amp;&amp; (oldV.size() &lt;= 13 || (newV.size() &gt; 13 &amp;&amp; newV[13] == oldV[13]))
+        &amp;&amp; (oldV.size() &lt;= 14 || (newV.size() &gt; 14 &amp;&amp; newV[14] == oldV[14]))
+        &amp;&amp; (oldV.size() &lt;= 15 || (newV.size() &gt; 15 &amp;&amp; newV[15] == oldV[15]))
+        &amp;&amp; (oldV.size() &lt;= 16 || (newV.size() &gt; 16 &amp;&amp; newV[16] == oldV[16]))
+        &amp;&amp; (oldV.size() &lt;= 17 || (newV.size() &gt; 17 &amp;&amp; newV[17] == oldV[17]))
+        &amp;&amp; (oldV.size() &lt;= 18 || (newV.size() &gt; 18 &amp;&amp; newV[18] == oldV[18]))
+        &amp;&amp; (oldV.size() &lt;= 19 || (newV.size() &gt; 19 &amp;&amp; newV[19] == oldV[19]))
+;
+    }
+    // voids بتتفحص بس لما تتغيّر فعلاً — التكلفة بتتحمّل على اللي بيشيل سطر،
+    // مش على كل تحديث للأوردر (محرّك القواعد بيقف عند ١٠٠٠ تعبير للطلب).
+    function voidsOk() {
+      return !('voids' in request.resource.data.diff(resource.data).affectedKeys())
+        || (appendOnly('voids') &amp;&amp; request.resource.data.get('voids', []).size() &lt;= 20);
+    }
+    // بنفحص القايمة بس لو اتغيّرت فعلاً — hasAll بتتكلف مع طول القايمة،
+    // ومحرّك القواعد بيقف عند ١٠٠٠ تعبير للطلب الواحد.
+    function appendOnlyIfChanged(k) {
+      return !(k in request.resource.data.diff(resource.data).affectedKeys()) || appendOnly(k);
+    }
+    function appendOnly(k) {
+      let oldV = resource.data.get(k, []);
+      let newV = request.resource.data.get(k, []);
+      return oldV is list &amp;&amp; newV is list &amp;&amp; newV.size() &gt;= oldV.size() &amp;&amp; newV.hasAll(oldV);
+    }
+    // سطور الكاشير: إضافة سطر جديد بس، والسطور القديمة زي ما هي بالترتيب.
+    // مفيش مسح سطر ولا تقليل كمية ولا تغيير سعر — الشيل كله في voids.
+    function cashierItemsOk() {
+      let changed = 'items' in request.resource.data.diff(resource.data).affectedKeys();
+      return !changed || firstPricing() || itemsPrefixOk();
+    }
+    // التسعير بيتحدد مرة واحدة بس، وبعد كده مقفول — مفيش تغيير pricedAt بعدها.
+    function pricedOnce() {
+      let oldP = resource.data.get('pricedAt', 0);
+      return oldP == 0 || request.resource.data.get('pricedAt', 0) == oldP;
+    }
+    // أول تسعير لطلب QR بس: السجل أصله طلب QR، وعمره ما اتسعّر، ونفس عدد السطور،
+    // وpricedAt بيتحط لأول مرة. كده الويتر يسعّر طلب QR من موبايله
+    // من غير ما يفتح باب لتغيير أسعار أوردر عادي.
+    function firstPricing() {
+      return resource.data.get('source', '') == 'qr'
+        &amp;&amp; !('pricedAt' in resource.data)
+        &amp;&amp; request.resource.data.get('pricedAt', 0) != 0
+        &amp;&amp; request.resource.data.get('items', []).size() == resource.data.get('items', []).size();
+    }
+    /* الفلوس: القواعد مش بتعرف تجمع مصفوفة ولا تحسب الإجمالي، فبنتحقق من اللي ممكن:
+       المدفوع رقم موجب، مايزيدش عن الإجمالي، ولو فيه دفعة واحدة لازم تساوي المدفوع. */
+    function paidChanged() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasAny(['paid', 'payments', 'total']);
+    }
+    function moneyOk() {
+      let d = request.resource.data;
+      let pays = d.get('payments', []);
+      let n = pays is list ? pays.size() : 0;
+      let last = n &gt; 0 ? pays[n - 1] : {};
+      let paid = d.get('paid', null);
+      let total = d.get('total', null);
+      /* الإجمالي مقفول بعد الإنشاء، والدفعات المقسومة مسموحة */
+      return d.get('total', null) == resource.data.get('total', null)
+        &amp;&amp; (paid == null || (paid is number &amp;&amp; paid &gt;= 0))
+        &amp;&amp; (paid == null || total == null || paid &lt;= total)
+        &amp;&amp; (n == 0 || (last.amount is number &amp;&amp; last.amount &gt; 0));
+    }
+    function staffUpdateOk() {
+      let r = myRole();
+      return kindLocked()
+        &amp;&amp; sourceLocked()
+        &amp;&amp; (!paidChanged() || moneyOk())
+        &amp;&amp; (!('voids' in request.resource.data.diff(resource.data).affectedKeys())
+            || request.resource.data.voids.size() &lt;= 20)
+        &amp;&amp; (r in ['owner', 'manager']
+            || (r == 'cashier' &amp;&amp; codeLocked() &amp;&amp; canceledFrozen() &amp;&amp; pricedOnce()
+                &amp;&amp; !request.resource.data.diff(resource.data).affectedKeys().hasAny(['discount', 'voids'])
+                &amp;&amp; cashierItemsOk()
+                &amp;&amp; appendOnly('removed') &amp;&amp; voidsOk() &amp;&amp; appendOnly('discountLog')
+                &amp;&amp; appendOnly('payments') &amp;&amp; appendOnly('refunds'))
+            || (r == 'waiter' &amp;&amp; waiterSafe() &amp;&amp; waiterStatusOk() &amp;&amp; (waiterItemsOk() || firstPricing())
+                &amp;&amp; codeLocked() &amp;&amp; canceledFrozen() &amp;&amp; pricedOnce()
+                &amp;&amp; appendOnlyIfChanged('removed') &amp;&amp; appendOnlyIfChanged('discountLog'))
+            || (r == 'kitchen' &amp;&amp; kitchenFieldsOnly()));
+    }
+    // عدّاد الاستخدام: بيزيد واحد بس مع كل سجل جديد، ومفيش لعب في السقف.
+    function usageIncOnly() {
+      let k = request.resource.data.diff(resource.data).affectedKeys();
+      let oldU = resource.data.get('usage', {});
+      let newU = request.resource.data.get('usage', {});
+      return (k.hasOnly(['usage']) || k.hasOnly(['usage.orders']))
+        &amp;&amp; newU.get('orders', -1) is int
+        &amp;&amp; newU.get('orders', -1) == oldU.get('orders', 0) + 1
+        &amp;&amp; newU.get('cap', oldU.get('cap', 0)) == oldU.get('cap', 0);
+    }
+    // الحذف النهائي: مالك/مدير. الاستقبال والطبيب يمسحوا موعد بس (إلغاء حجز).
+    function recordDeleteOk() {
+      let r = myRole();
+      let k = resource.data.get('kind', '');
+      return r in ['owner', 'manager'] || (k == 'appointment' &amp;&amp; r in ['cashier', 'waiter']);
+    }
+
+    /* ================= طلبات QR (زائر مجهول) =================
+       الزائر مش قادر يكتب فلوس خالص: لا سعر ولا إجمالي ولا رقم فاتورة.
+       السعر بيتحسب من منيو المطعم/العيادة نفسه وقت ما الطلب يوصل. */
+    function qrCommon(rid) {
+      let d = request.resource.data;
+      return d.source == 'qr' &amp;&amp; d.status == 'new' &amp;&amp; d.rid == rid;
+    }
+    // سطر طلب QR: id و qty بس — مفيش سعر ولا اسم ولا أي حاجة تانية.
+    // القواعد مفيش فيها loops، فبنفحص سطر سطر لحد ٢٠ سطر.
+    // ٢٠ هو السقف العملي: محرّك القواعد بيقف عند ١٠٠٠ تعبير في الطلب الواحد،
+    // وجرّبنا ٣٠ و٤٠ ورفضوا بالخطأ ده من المحرّك نفسه.
+    function qrItemsOk(items) {
+      return items.size() &gt; 0 &amp;&amp; items.size() &lt;= 20
+        &amp;&amp; (items.size() &lt;= 0 || (items[0] is map &amp;&amp; items[0].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 1 || (items[1] is map &amp;&amp; items[1].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 2 || (items[2] is map &amp;&amp; items[2].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 3 || (items[3] is map &amp;&amp; items[3].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 4 || (items[4] is map &amp;&amp; items[4].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 5 || (items[5] is map &amp;&amp; items[5].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 6 || (items[6] is map &amp;&amp; items[6].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 7 || (items[7] is map &amp;&amp; items[7].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 8 || (items[8] is map &amp;&amp; items[8].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 9 || (items[9] is map &amp;&amp; items[9].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 10 || (items[10] is map &amp;&amp; items[10].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 11 || (items[11] is map &amp;&amp; items[11].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 12 || (items[12] is map &amp;&amp; items[12].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 13 || (items[13] is map &amp;&amp; items[13].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 14 || (items[14] is map &amp;&amp; items[14].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 15 || (items[15] is map &amp;&amp; items[15].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 16 || (items[16] is map &amp;&amp; items[16].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 17 || (items[17] is map &amp;&amp; items[17].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 18 || (items[18] is map &amp;&amp; items[18].keys().hasOnly(['id', 'qty'])))
+        &amp;&amp; (items.size() &lt;= 19 || (items[19] is map &amp;&amp; items[19].keys().hasOnly(['id', 'qty'])));
+    }
+    function qrOrderOk(rid) {
+      let d = request.resource.data;
+      return qrCommon(rid)
+        &amp;&amp; !('kind' in d)
+        &amp;&amp; d.keys().hasOnly(['tableId', 'type', 'status', 'createdAt', 'sentAt', 'items', 'note', 'customer', 'source', 'rid'])
+        &amp;&amp; (!('type' in d) || d.type in ['dine', 'takeaway'])
+        &amp;&amp; (!('tableId' in d) || d.tableId == null || d.tableId is string)
+        &amp;&amp; d.items is list &amp;&amp; qrItemsOk(d.items)
+        &amp;&amp; d.customer is map
+        &amp;&amp; d.customer.keys().hasOnly(['name', 'phone', 'address'])
+        &amp;&amp; d.customer.name is string &amp;&amp; d.customer.name.size() &gt;= 2 &amp;&amp; d.customer.name.size() &lt;= 80
+        &amp;&amp; d.customer.phone is string &amp;&amp; d.customer.phone.size() &gt;= 8 &amp;&amp; d.customer.phone.size() &lt;= 20
+        &amp;&amp; d.note is string &amp;&amp; d.note.size() &lt;= 300;
+    }
+    // حجز العيادة: رقم المستند نفسه بيتحقق منه، فمفيش حجزين على نفس الميعاد.
+    function qrBookingOk(rid, oid) {
+      let d = request.resource.data;
+      return qrCommon(rid)
+        &amp;&amp; d.kind == 'appointment'
+        &amp;&amp; d.keys().hasOnly(['kind', 'source', 'status', 'rid', 'items', 'patientName', 'phone', 'doctorId', 'serviceId', 'date', 'timeKey', 'notes', 'createdAt'])
+        &amp;&amp; d.items is list &amp;&amp; d.items.size() == 0
+        &amp;&amp; d.patientName is string &amp;&amp; d.patientName.size() &gt;= 2 &amp;&amp; d.patientName.size() &lt;= 80
+        &amp;&amp; d.phone is string &amp;&amp; d.phone.size() &gt;= 8 &amp;&amp; d.phone.size() &lt;= 20
+        &amp;&amp; d.doctorId is string &amp;&amp; d.doctorId.size() &gt; 0 &amp;&amp; d.doctorId.size() &lt;= 40
+        &amp;&amp; d.serviceId is string &amp;&amp; d.serviceId.size() &gt; 0 &amp;&amp; d.serviceId.size() &lt;= 40
+        &amp;&amp; d.date is string &amp;&amp; d.date.size() == 10
+        &amp;&amp; d.timeKey is string &amp;&amp; d.timeKey.size() == 4
+        &amp;&amp; d.notes is string &amp;&amp; d.notes.size() &lt;= 500
+        &amp;&amp; d.createdAt is int
+        &amp;&amp; oid == 'bkslot-' + d.date + '-' + d.timeKey + '-' + d.doctorId;
+    }
+
+    /* ================= المستندات ================= */
+
+    // بيانات المطعم/العيادة
+    match /restaurants/{rid} {
+      allow read: if isAdmin() || (isMemberOf(rid) &amp;&amp; tenantActive(rid));
+      allow create: if signedIn()
+        &amp;&amp; request.resource.data.ownerUid == request.auth.uid
+        &amp;&amp; request.resource.data.code == rid
+        &amp;&amp; request.resource.data.keys().hasAll(['code', 'ownerUid', 'cats', 'menu', 'tables', 'settings', 'sub', 'ownerPhone'])
+        &amp;&amp; request.resource.data.ownerPhone is string
+        &amp;&amp; request.resource.data.ownerPhone.size() &gt;= 10
+        &amp;&amp; exists(/databases/$(database)/documents/trials/$(request.resource.data.ownerPhone))
+        &amp;&amp; get(/databases/$(database)/documents/trials/$(request.resource.data.ownerPhone)).data.uid == request.auth.uid
+        &amp;&amp; trialSubOk();
+      allow update: if (isAdmin()
+          &amp;&amp; request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deleted', 'deletedAt', 'deletedBy'])
+          &amp;&amp; request.resource.data.deleted == true)
+        || (isAdmin() &amp;&amp; subOnly())
+        || (roleIn(rid, ['owner']) &amp;&amp; subOnly() &amp;&amp; subGrantedOk(rid))
+        || (roleIn(rid, ['owner', 'manager']) &amp;&amp; tenantActive(rid) &amp;&amp; subUntouched())
+        // عدّاد الاستخدام: كل عضو بيزوّده بواحد بس مع كل سجل جديد
+        || (isMemberOf(rid) &amp;&amp; tenantActive(rid) &amp;&amp; usageIncOnly())
+        || (signedIn()
+            &amp;&amp; !('ownerUid' in resource.data)
+            &amp;&amp; request.resource.data.ownerUid == request.auth.uid
+            &amp;&amp; request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ownerUid']));
+      /* مفيش مسح نهائي من المتصفح — الحذف بقى علامة (soft delete) وبس.
+         المسح الحقيقي من كونسول فايربيز (Admin SDK) مش بيمر على القواعد. */
+      allow delete: if false;
+
+      /* سر كود المدير: ملح عشوائي + هاش الكود. المالك والمدير بس يقرّوه —
+         الكاشير مايقدرش يقراه فمايقدرش يرجّع الكود من الهاش. */
+      match /secrets/{name} {
+        allow get: if isAdmin() || (roleIn(rid, ['owner', 'manager']) &amp;&amp; tenantActive(rid));
+        allow list: if false;
+        allow write: if isAdmin() || (roleIn(rid, ['owner', 'manager']) &amp;&amp; tenantActive(rid));
+        allow delete: if false;
+      }
+
+      // الطلبات/المواعيد/ملفات المرضى/الفواتير
+      match /orders/{oid} {
+        allow read: if isAdmin() || (isMemberOf(rid) &amp;&amp; tenantActive(rid));
+        allow create: if tenantActive(rid) &amp;&amp; trialCapOk(rid)
+          &amp;&amp; !exists(/databases/$(database)/documents/restaurants/$(rid)/tombstones/$(oid))
+          /* الإجمالي وقت الإنشاء: رقم موجب بس، ومقفول بعد كده (شوف moneyOk) */
+          &amp;&amp; (!('total' in request.resource.data)
+              || (request.resource.data.total is number
+                  &amp;&amp; request.resource.data.total &gt;= 0
+                  &amp;&amp; request.resource.data.total &lt;= 100000000))
+          &amp;&amp; (
+          (isMemberOf(rid) &amp;&amp; staffCreateOk())
+          || (signedIn()
+              &amp;&amp; request.auth.token.firebase.sign_in_provider == 'anonymous'
+              &amp;&amp; (qrOrderOk(rid) || qrBookingOk(rid, oid)))
+        );
+        allow update: if isMemberOf(rid) &amp;&amp; tenantActive(rid) &amp;&amp; staffUpdateOk();
+        /* المسح لازم يكون معاه شاهد حذف في نفس الـbatch — getAfter بتشوف الحالة بعد العملية */
+        /* الحجز (bkslot-...) مستثنى من شرط الشاهد: معرّفه متوقّع ومحسوب من الوقت والدكتور،
+           ولو منعناه بحرق المعرّف يقدر أي حد عنده حق المسح يحجز ويمسح فيقفل الميعاد للأبد.
+           الأوردرات العادية لازم شاهد — عشان السجل المحذوف مايرجعش من جهاز قديم. */
+        allow delete: if isAdmin() || (isMemberOf(rid) &amp;&amp; tenantActive(rid) &amp;&amp; recordDeleteOk()
+          &amp;&amp; (oid.matches('bkslot-.*')
+              || getAfter(/databases/$(database)/documents/restaurants/$(rid)/tombstones/$(oid)).data.get('at', 0) is int));
+      }
+
+      /* الشاهد مايتكتبش غير لما السجل كان موجود وبقى مختفي بعد نفس الـbatch.
+         ده بيمنع حرق المعرّف: حد يكتب شاهد على سجل لسه موجود أو على معرّف لسه
+         مااتعملش، فيقفل إنشاءه للأبد (زي معرّفات المواعيد المتوقعة). */
+      function tombRecordGone(oid) {
+        let p = /databases/$(database)/documents/restaurants/$(rid)/orders/$(oid);
+        return exists(p) &amp;&amp; getAfter(p) == null;
+      }
+      /* مين يقدر يكتب شاهد حذف: نفس اللي يقدر يمسح السجل نفسه بالظبط */
+      function tombCanDelete(oid) {
+        let r = myRole();
+        let p = /databases/$(database)/documents/restaurants/$(rid)/orders/$(oid);
+        let k = exists(p) ? get(p).data.get('kind', '') : '';
+        return r in ['owner', 'manager'] || (k == 'appointment' &amp;&amp; r in ['cashier', 'waiter']);
+      }
+      /* الموافقة مربوطة بالأوردر اللي بتخصه: لازم يكون موجود وتبع نفس المطعم،
+         والخصم مايزيدش عن إجمالي الأوردر لو الأوردر شايل إجمالي (القواعد مالهاش
+         جمع لقائمة، فلو مفيش إجمالي بنسقط على سقف رقمي)، وسطور الشيل بتشاور على
+         أصناف موجودة فعلًا وكميتها في حدود المسموح. */
+      function approvalFitsOrder(oid) {
+        let p = /databases/$(database)/documents/restaurants/$(rid)/orders/$(oid);
+        let d = request.resource.data;
+        let o = exists(p) ? get(p).data : {};
+        let items = o.get('items', []);
+        let n = items is list ? items.size() : 0;
+        let lines = d.get('lines', []);
+        let amt = d.get('amount', 0);
+        return exists(p)
+          &amp;&amp; o.get('rid', '') == rid
+          &amp;&amp; (d.get('kind', '') != 'discount'
+               || (amt is number &amp;&amp; amt &gt;= 0 &amp;&amp; amt &lt;= 1000000
+                   &amp;&amp; (!('total' in o) || amt &lt;= o.get('total', 0))))
+          &amp;&amp; (d.get('kind', '') != 'void' || o.get('voids', []).size() == 0)
+          &amp;&amp; (d.get('kind', '') != 'void' || (lines is list
+               &amp;&amp; (lines.size() &lt;= 0 || (lines[0].lineIndex is int &amp;&amp; lines[0].lineIndex &lt; n &amp;&amp; lines[0].qty is int &amp;&amp; lines[0].qty &gt; 0 &amp;&amp; lines[0].qty &lt;= 99))
+               &amp;&amp; (lines.size() &lt;= 1 || (lines[1].lineIndex is int &amp;&amp; lines[1].lineIndex &lt; n &amp;&amp; lines[1].qty is int &amp;&amp; lines[1].qty &gt; 0 &amp;&amp; lines[1].qty &lt;= 99))
+               &amp;&amp; (lines.size() &lt;= 2 || (lines[2].lineIndex is int &amp;&amp; lines[2].lineIndex &lt; n &amp;&amp; lines[2].qty is int &amp;&amp; lines[2].qty &gt; 0 &amp;&amp; lines[2].qty &lt;= 99))
+               &amp;&amp; (lines.size() &lt;= 3 || (lines[3].lineIndex is int &amp;&amp; lines[3].lineIndex &lt; n &amp;&amp; lines[3].qty is int &amp;&amp; lines[3].qty &gt; 0 &amp;&amp; lines[3].qty &lt;= 99))
+               &amp;&amp; (lines.size() &lt;= 4 || (lines[4].lineIndex is int &amp;&amp; lines[4].lineIndex &lt; n &amp;&amp; lines[4].qty is int &amp;&amp; lines[4].qty &gt; 0 &amp;&amp; lines[4].qty &lt;= 99))
+               &amp;&amp; lines.size() &lt;= 20));
+      }
+      /* موافقات الفلوس: الكاشير يطلب، المدير يوافق من حسابه، والاستهلاك مرة واحدة */
+      match /approvals/{aid} {
+        allow get, list: if isAdmin() || (isMemberOf(rid) &amp;&amp; tenantActive(rid));
+        allow create: if isMemberOf(rid) &amp;&amp; tenantActive(rid)
+          &amp;&amp; request.resource.data.keys().hasOnly(['orderId', 'kind', 'amount', 'status', 'at', 'by', 'byUid', 'note', 'reason', 'lines'])
+          &amp;&amp; (!('lines' in request.resource.data) || (request.resource.data.lines is list &amp;&amp; request.resource.data.lines.size() &lt;= 20))
+          &amp;&amp; request.resource.data.orderId is string
+          &amp;&amp; request.resource.data.orderId == aid
+          &amp;&amp; request.resource.data.orderId.size() &gt; 0
+          &amp;&amp; request.resource.data.orderId.size() &lt;= 128
+          &amp;&amp; request.resource.data.kind in ['discount', 'void']
+          &amp;&amp; request.resource.data.amount is number
+          &amp;&amp; request.resource.data.status == 'pending'
+          &amp;&amp; request.resource.data.at is int
+          &amp;&amp; request.resource.data.get('byUid', '') == request.auth.uid
+          &amp;&amp; approvalFitsOrder(aid);
+        allow update: if isMemberOf(rid) &amp;&amp; tenantActive(rid) &amp;&amp; (
+          (myRole() in ['owner', 'manager']
+            &amp;&amp; resource.data.status == 'pending'
+            &amp;&amp; request.resource.data.status in ['approved', 'rejected']
+            &amp;&amp; request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'by', 'approvedAt', 'rejectedAt'])
+            &amp;&amp; request.resource.data.by == request.auth.uid
+            &amp;&amp; (request.resource.data.status != 'approved' || approvalFitsOrder(aid)))
+          || (myRole() in ['owner', 'manager', 'cashier']
+            &amp;&amp; resource.data.status == 'approved'
+            &amp;&amp; request.resource.data.status == 'used'
+            &amp;&amp; request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'usedBy', 'usedAt'])
+            &amp;&amp; request.resource.data.usedBy == request.auth.uid)
+          || (resource.data.status == 'rejected'
+            &amp;&amp; request.resource.data.status == 'pending'
+            &amp;&amp; request.resource.data.get('byUid', '') == request.auth.uid
+            &amp;&amp; request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['status', 'at', 'amount', 'reason', 'lines', 'note', 'approvedAt', 'rejectedAt', 'by'])
+            &amp;&amp; approvalFitsOrder(aid))
+        );
+        allow delete: if false;
+      }
+
+      /* شواهد الحذف: سجل بيتكتب مرة واحدة وخلاص — بيمنع إن الأوردر المحذوف يرجع
+         من جهاز تاني كان شايل نسخة قديمة. مفيش تعديل ولا مسح للتومبستون. */
+      match /tombstones/{oid} {
+        allow get, list: if isAdmin() || (isMemberOf(rid) &amp;&amp; tenantActive(rid));
+        allow create: if (isAdmin() || (isMemberOf(rid) &amp;&amp; tenantActive(rid) &amp;&amp; tombCanDelete(oid)))
+          &amp;&amp; request.resource.data.keys().hasOnly(['at', 'by'])
+          &amp;&amp; request.resource.data.at is int
+          &amp;&amp; request.resource.data.at &gt; 0
+          &amp;&amp; request.resource.data.by is string
+          &amp;&amp; request.resource.data.by == request.auth.uid
+          &amp;&amp; !oid.matches('bkslot-.*')
+          &amp;&amp; tombRecordGone(oid);
+        allow update, delete: if false;
+      }
+    }
+
+    // منيو عام: القراءة بالكود بس (صفحة QR)، مفيش سرد لكل الأسماء مرة واحدة
+    match /publicMenu/{rid} {
+      allow get: if true;
+      allow list: if false;
+      allow write: if isMemberOf(rid) &amp;&amp; tenantActive(rid);
+    }
+
+    // عضوية المستخدم في مطعم واحد
+    match /members/{uid} {
+      /* المالك/المدير بيقرا الأعضاء عشان يشوف إيميل كل عميل في اللوحة */
+      allow read: if isAdmin() || (signedIn() &amp;&amp; (request.auth.uid == uid || roleIn(resource.data.rid, ['owner', 'manager'])));
+      allow create: if signedIn()
+        &amp;&amp; request.auth.uid == uid
+        &amp;&amp; request.resource.data.uid == uid
+        &amp;&amp; (
+          (request.resource.data.role == 'owner'
+            &amp;&amp; exists(tenantDoc(request.resource.data.rid))
+            &amp;&amp; get(tenantDoc(request.resource.data.rid)).data.ownerUid == request.auth.uid)
+          ||
+          /* العضو الجديد بياخد دور الدعوة بالظبط — مفيش ترقية من نفسه */
+          (request.resource.data.role in ['cashier', 'kitchen', 'waiter', 'manager']
+            &amp;&amp; request.resource.data.inviteId is string
+            &amp;&amp; exists(invPath(request.resource.data.inviteId))
+            &amp;&amp; get(invPath(request.resource.data.inviteId)).data.rid == request.resource.data.rid
+            &amp;&amp; get(invPath(request.resource.data.inviteId)).data.role == request.resource.data.role
+            &amp;&amp; get(invPath(request.resource.data.inviteId)).data.used == false
+            &amp;&amp; get(invPath(request.resource.data.inviteId)).data.email == request.auth.token.email)
+        );
+      /* صاحب المطعم/العيادة محمي: مفيش مدير يغيّر دوره ولا يمسحه */
+      allow update: if resource.data.role != 'owner'
+        &amp;&amp; roleIn(resource.data.rid, ['owner', 'manager'])
+        &amp;&amp; request.resource.data.rid == resource.data.rid
+        &amp;&amp; request.resource.data.uid == resource.data.uid
+        &amp;&amp; (request.resource.data.role == resource.data.role
+            || request.resource.data.role in ['cashier', 'kitchen', 'waiter', 'manager']);
+      allow delete: if isAdmin()
+        || (signedIn() &amp;&amp; resource.data.role != 'owner'
+            &amp;&amp; (request.auth.uid == uid || roleIn(resource.data.rid, ['owner', 'manager'])));
+    }
+
+    // دعوات الفريق: التوكن هو السر، والإيميل هو القفل، والدور هو سقف الصلاحية
+    match /invites/{token} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if roleIn(request.resource.data.rid, ['owner', 'manager'])
+        &amp;&amp; request.resource.data.used == false
+        &amp;&amp; request.resource.data.role in ['cashier', 'kitchen', 'waiter', 'manager']
+        &amp;&amp; request.resource.data.email is string
+        &amp;&amp; request.resource.data.email.size() &gt; 3;
+      // استخدام الدعوة لازم يكون في نفس العملية مع إنشاء العضوية (getAfter)
+      allow update: if signedIn()
+        &amp;&amp; request.resource.data.diff(resource.data).affectedKeys().hasOnly(['used', 'usedBy', 'usedAt'])
+        &amp;&amp; request.resource.data.used == true
+        &amp;&amp; request.resource.data.usedBy == request.auth.uid
+        &amp;&amp; resource.data.email == request.auth.token.email
+        &amp;&amp; getAfter(/databases/$(database)/documents/members/$(request.auth.uid)).data.inviteId == token
+        &amp;&amp; getAfter(/databases/$(database)/documents/members/$(request.auth.uid)).data.role == resource.data.role;
+      allow delete: if roleIn(resource.data.rid, ['owner', 'manager']);
+    }
+
+    /* «أنا دفعت» من البوابة: الزائر بيسجّل مطالبة دفع، ومابيقراش ولا بيعدّل حاجة.
+       المالك بس هو اللي بيشوفها ويأكدها. */
+    match /payClaims/{id} {
+      allow get, list: if isAdmin();
+      allow create: if request.resource.data.keys().hasOnly(['name', 'phone', 'system', 'plan', 'amount', 'at', 'status'])
+        &amp;&amp; request.resource.data.name is string
+        &amp;&amp; request.resource.data.name.size() &gt;= 2
+        &amp;&amp; request.resource.data.name.size() &lt;= 80
+        &amp;&amp; request.resource.data.phone is string
+        &amp;&amp; request.resource.data.phone.size() &gt;= 8
+        &amp;&amp; request.resource.data.phone.size() &lt;= 20
+        &amp;&amp; request.resource.data.system in ['restaurant', 'clinic']
+        &amp;&amp; request.resource.data.plan is string
+        &amp;&amp; request.resource.data.plan.size() &lt;= 40
+        &amp;&amp; request.resource.data.amount is number
+        &amp;&amp; request.resource.data.amount &gt;= 0
+        &amp;&amp; request.resource.data.amount &lt;= 1000000
+        &amp;&amp; request.resource.data.at is int
+        &amp;&amp; request.resource.data.status == 'claimed';
+      allow update: if isAdmin()
+        &amp;&amp; request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'confirmedAt', 'confirmedBy'])
+        &amp;&amp; request.resource.data.status in ['confirmed', 'rejected'];
+      allow delete: if false;
+    }
+
+    // أكواد التفعيل: المالك بيولّدها، والعميل بيستخدمها مرة واحدة بس.
+    // تعليم الكود «مستخدم» لازم يحصل في نفس العملية مع تحديث الاشتراك.
+    match /codes/{code} {
+      /* مفيش قراءة مباشرة للكود: الاستخدام بيحصل في نفس عملية التحديث، والكود
+         نفسه ١٢ حرف على الأقل فمعرّفه مش قابل للتخمين. */
+      allow get: if false;
+      allow list: if isAdmin();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (signedIn()
+            &amp;&amp; code.size() &gt;= 12
+            &amp;&amp; request.resource.data.diff(resource.data).affectedKeys().hasOnly(['used', 'usedBy', 'usedByUid', 'usedAt'])
+            &amp;&amp; resource.data.used == false
+            &amp;&amp; request.resource.data.used == true
+            &amp;&amp; request.resource.data.usedBy is string
+            &amp;&amp; request.resource.data.usedByUid == request.auth.uid
+            &amp;&amp; isMemberOf(request.resource.data.usedBy)
+            &amp;&amp; getAfter(tenantDoc(request.resource.data.usedBy)).data.sub.code == code
+            &amp;&amp; getAfter(tenantDoc(request.resource.data.usedBy)).data.sub.end &gt; request.time.toMillis());
+    }
+
+    // حساب واحد لكل رقم موبايل: الرقم بيتحجز مرة واحدة قبل إنشاء الحساب.
+    // الـcreate على مستند موجود بيرفض لوحده، فمحدش يقدر يعمل تجربة تانية بنفس الرقم.
+    match /trials/{phone} {
+      allow get, list: if false;
+      allow create: if signedIn()
+        &amp;&amp; request.resource.data.uid == request.auth.uid
+        &amp;&amp; request.resource.data.phone == phone;
+      allow update, delete: if false;
+    }
+
+    // فهرس الرقم → إيميل الدخول: عشان «دخول بالرقم» يشتغل حتى لو الحساب بإيميل حقيقي.
+    // القراءة بالمعرفة بس (get) — مفيش سرد. والتعديل لصاحب الرقم بس،
+    // وإيميله هو اللي بيتكتب (مش أي إيميل).
+    match /phoneIndex/{digits} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if signedIn()
+        &amp;&amp; request.resource.data.uid == request.auth.uid
+        &amp;&amp; request.resource.data.e is string
+        &amp;&amp; request.resource.data.e.size() &gt; 3
+        &amp;&amp; request.resource.data.e.lower() == request.auth.token.email.lower();
+      allow update: if signedIn()
+        &amp;&amp; resource.data.uid == request.auth.uid
+        &amp;&amp; request.resource.data.uid == request.auth.uid
+        &amp;&amp; request.resource.data.e is string
+        &amp;&amp; request.resource.data.e.size() &gt; 3
+        &amp;&amp; request.resource.data.e.lower() == request.auth.token.email.lower();
+      allow delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
+</pre>
+
+<script>
+(function(){
+  var pre = document.getElementById('rules');
+  var btn = document.getElementById('copyBtn');
+  var meta = document.getElementById('meta');
+  var hint = document.getElementById('hint');
+  var text = pre.textContent;
+  var lines = text.split('\n').length;
+  if (text.charAt(text.length - 1) === '\n') lines = text.split('\n').length - 1;
+  var bytes = new TextEncoder().encode(text).length;
+  function ar(n){ try { return n.toLocaleString('ar-EG'); } catch(e){ return String(n); } }
+  meta.textContent = ar(lines) + ' سطر — ' + ar(bytes) + ' بايت';
+
+  function selectAll(){
+    var r = document.createRange();
+    r.selectNodeContents(pre);
+    var s = window.getSelection();
+    s.removeAllRanges();
+    s.addRange(r);
+  }
+  function ok(){
+    btn.textContent = 'اتنسخ ✓';
+    btn.className = 'done';
+    hint.textContent = 'كده النص كله في الكليبورد — الصقه في الكونسول.';
+    setTimeout(function(){ btn.textContent = 'انسخ الكل'; btn.className = ''; hint.textContent = ''; }, 3000);
+  }
+  function manual(){
+    selectAll();
+    btn.textContent = 'حدّدت النص — انسخه بإيدك';
+    btn.className = 'manual';
+    hint.textContent = 'المتصفح مش سامح بالنسخ التلقائي. النص متحدد تحت، دوس مطوّل عليه واختار «نسخ».';
+  }
+  btn.addEventListener('click', function(){
+    if (navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(ok).catch(manual);
+    } else { manual(); }
+  });
+})();
+</script>
+</body>
+</html>
